@@ -37,7 +37,19 @@ from lumina_inference.dataset.virtual_node import (
     select_demand_stats,
     variant_from_metadata,
 )
-from lumina_inference.model.hetero_model import HGT
+from lumina_inference.model.hetero_model import EHGT, HGT
+
+
+def _parse_edge_key_dict(mapping):
+    """Convert JSON-stringified tuple keys (or list keys) back to tuples."""
+    parsed = {}
+    for key, value in mapping.items():
+        if isinstance(key, str) and key.startswith("("):
+            key = ast.literal_eval(key)
+        elif isinstance(key, list):
+            key = tuple(key)
+        parsed[key] = value
+    return parsed
 
 
 def _safe_edge_attr_dict(batch):
@@ -286,7 +298,7 @@ class Modeler:
     # -- model loading --------------------------------------------------------
 
     def load_model(self, config_data: dict, state_dict: dict):
-        """Construct the HGT model from config and state dict.
+        """Construct the HGT or EHGT model from config and state dict.
 
         Args:
             config_data (dict): Parsed JSON configuration describing model
@@ -304,23 +316,29 @@ class Modeler:
         """
         # Convert metadata edge keys from strings to tuples if needed
         if "edges" in config_data.get("metadata", {}):
-            edges_dict = {}
-            for key, value in config_data["metadata"]["edges"].items():
-                if isinstance(key, str) and key.startswith("("):
-                    key = ast.literal_eval(key)
-                edges_dict[key] = value
-            config_data["metadata"]["edges"] = edges_dict
+            config_data["metadata"]["edges"] = _parse_edge_key_dict(
+                config_data["metadata"]["edges"]
+            )
 
         models_cfg = config_data["config"]["models"]
-        hgt_cfg = models_cfg.get("HGT") or models_cfg.get("HeteroGNN")
-        if hgt_cfg is None:
+        if "EHGT" in models_cfg:
+            arch_cls = EHGT
+            arch_cfg = models_cfg["EHGT"]
+        elif "HGT" in models_cfg or "HeteroGNN" in models_cfg:
+            arch_cls = HGT
+            arch_cfg = models_cfg.get("HGT") or models_cfg.get("HeteroGNN")
+        else:
             raise KeyError(
-                "config['models'] must contain an 'HGT' or 'HeteroGNN' key"
+                "config['models'] must contain an 'EHGT', 'HGT', or 'HeteroGNN' key"
             )
-        # Splat the whole architecture config, as training does, so that a
-        # checkpoint's hyperparameters reach the constructor whether or not
-        # this file knows their names. HGT absorbs unknown keys via **kwargs.
-        model_kwargs = dict(hgt_cfg)
+        # Splat the whole architecture config so checkpoint hyperparameters
+        # reach the constructor whether or not this file knows their names.
+        # HGT/EHGT absorb unknown keys via **kwargs.
+        model_kwargs = dict(arch_cfg)
+        if isinstance(model_kwargs.get("edge_dim_dict"), dict):
+            model_kwargs["edge_dim_dict"] = _parse_edge_key_dict(
+                model_kwargs["edge_dim_dict"]
+            )
         model_kwargs.update(
             metadata=config_data["metadata"],
             input_channels=config_data["input_channels"],
@@ -329,7 +347,7 @@ class Modeler:
         model_kwargs.setdefault("hidden_channels", 64)
         model_kwargs.setdefault("num_layers", 3)
         model_kwargs.setdefault("num_heads", 1)
-        model = HGT(**model_kwargs).to(self.device)
+        model = arch_cls(**model_kwargs).to(self.device)
 
         # state_dict is the raw output of safetensors.load_file; remap keys
         checkpoint_dict = {

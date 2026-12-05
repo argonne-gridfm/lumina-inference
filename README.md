@@ -307,11 +307,13 @@ detection entirely.
 
 ### 🧮 Model configuration keys
 
-The whole `config["models"]["HGT"]` block reaches the model constructor, so
+The whole `config["models"]["HGT"]` (or `config["models"]["EHGT"]`) block reaches the model constructor, so
 architecture keys recorded at training time apply automatically — including
 `use_demand_sum_rule`, which ties each graph's total active generation to its
 demand plus estimated series losses instead of letting each generator pick a
-setpoint alone. It defaults to off.
+setpoint alone (defaults to off). For `EHGT` checkpoints, `edge_dim_dict`,
+`edge_attr_norm`, and `edge_attr_scale` control how transmission branch
+attributes (`edge_attr`) are encoded into attention keys and values.
 
 ### 📥 Ingestion Functions
 

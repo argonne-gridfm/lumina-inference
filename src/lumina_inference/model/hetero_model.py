@@ -20,6 +20,8 @@ import torch.nn.functional as F
 from torch_geometric.nn import (HGTConv, Linear, global_add_pool,
                                 global_max_pool)
 
+from lumina_inference.model.ehgt_conv import EHGTConv
+
 _MIN_LOSS_FRACTION, _MAX_LOSS_FRACTION = 0.005, 0.06
 
 _BRANCH_COLS = {
@@ -45,6 +47,7 @@ class HGT(torch.nn.Module):
                  dropout=0.0,
                  backend="sage",
                  edge_attr_dim=None,
+                 use_graph_norm=False,
                  use_demand_sum_rule=False,
                  **kwargs):
         r""" Heterogeneous Graph Transformer (HGT) model.
@@ -60,6 +63,7 @@ class HGT(torch.nn.Module):
             num_heads (int): Number of multi-head-attention heads. Defaults to 1.
             backend (str): Graph convolutional layer backend. Defaults to "sage".
             edge_attr_dim (int, optional): Dimension of edge attributes for GAT. Defaults to None.
+            use_graph_norm (bool): Unsupported in inference; must be False. Defaults to False.
             use_demand_sum_rule (bool): Tie sum(Pg) to total demand instead of letting each
                 generator pick alone. Applied independently of `minmax_scaling`, so qg, va
                 and vm are untouched either way. Defaults to False.
@@ -68,6 +72,14 @@ class HGT(torch.nn.Module):
 
         self.lin_dict = torch.nn.ModuleDict()
         self.dropout = float(dropout)
+        if not use_graph_norm and "graph_norm" in kwargs:
+            use_graph_norm = bool(kwargs.pop("graph_norm"))
+        else:
+            kwargs.pop("graph_norm", None)
+        if use_graph_norm:
+            raise ValueError(
+                "use_graph_norm=True is not supported in lumina-inference."
+            )
 
         # Handle both old tuple format and new dict format
         if isinstance(metadata, dict):
@@ -90,10 +102,10 @@ class HGT(torch.nn.Module):
             self.lin_dict[node_type] = Linear(input_channels[node_type], hidden_channels)
 
         metadata_tuple = (self.node_types, self.edge_types)
-        self.convs = torch.nn.ModuleList()
-        for _ in range(num_layers):
-            conv = HGTConv(hidden_channels, hidden_channels, metadata_tuple, num_heads)
-            self.convs.append(conv)
+        self.convs = torch.nn.ModuleList([
+            self._build_conv(hidden_channels, metadata_tuple, num_heads)
+            for _ in range(num_layers)
+        ])
 
         # Output layers for target node types
         self.out_dict = torch.nn.ModuleDict({
@@ -104,6 +116,12 @@ class HGT(torch.nn.Module):
         self.use_demand_sum_rule = bool(use_demand_sum_rule)
 
         self.reset_parameters()
+
+    def _build_conv(self, hidden_channels, metadata_tuple, num_heads):
+        return HGTConv(hidden_channels, hidden_channels, metadata_tuple, num_heads)
+
+    def _forward_conv(self, conv, x_dict, edge_index_dict, edge_attr_dict=None, batch_dict=None):
+        return conv(x_dict, edge_index_dict)
 
     def reset_parameters(self):
         """Reset parameters of the model."""
@@ -151,8 +169,11 @@ class HGT(torch.nn.Module):
             }
 
         # Message passing
+        batch_dict = kwargs.get("batch_dict")
         for conv in self.convs:
-            x_dict = conv(x_dict, edge_index_dict)
+            x_dict = self._forward_conv(
+                conv, x_dict, edge_index_dict, edge_attr_dict, batch_dict
+            )
             x_dict = {key: F.relu(x) for key, x in x_dict.items()}
             if self.dropout > 0.0:
                 x_dict = {
@@ -275,3 +296,76 @@ class HGT(torch.nn.Module):
         lam = lam0 + (resid - f0) / slope.clamp_min(1e-9)
 
         return _pmin + span * torch.sigmoid(zz + lam[gb])
+
+
+class EHGT(HGT):
+    """Enhanced Heterogeneous Graph Transformer (EHGT) model for OPF inference.
+
+    Incorporates multi-dimensional continuous edge attributes (``edge_attr``)
+    into HGT message passing while retaining parameter and ``state_dict``
+    compatibility with pretrained HGT models. ``edge_attr_norm`` and
+    ``edge_attr_scale`` select the edge-attribute normalization of every layer
+    (see :class:`~lumina_inference.model.ehgt_conv.EHGTConv`).
+    """
+
+    def __init__(
+        self,
+        metadata,
+        input_channels,
+        hidden_channels=64,
+        out_channels=2,
+        num_layers=3,
+        num_heads=1,
+        dropout=0.0,
+        edge_dim_dict=None,
+        edge_attr_norm="log_minmax",
+        edge_attr_scale=1e-3,
+        backend="sage",
+        use_graph_norm=False,
+        use_demand_sum_rule=False,
+        **kwargs,
+    ):
+        if edge_dim_dict is None and isinstance(metadata, dict) and "edges" in metadata:
+            edge_dim_dict = dict(metadata["edges"])
+        self.edge_dim_dict = edge_dim_dict
+        self.edge_attr_norm = edge_attr_norm
+        self.edge_attr_scale = float(edge_attr_scale)
+        super().__init__(
+            metadata=metadata,
+            input_channels=input_channels,
+            hidden_channels=hidden_channels,
+            out_channels=out_channels,
+            num_layers=num_layers,
+            num_heads=num_heads,
+            dropout=dropout,
+            backend=backend,
+            use_graph_norm=use_graph_norm,
+            use_demand_sum_rule=use_demand_sum_rule,
+            **kwargs,
+        )
+
+    def _build_conv(self, hidden_channels, metadata_tuple, num_heads):
+        return EHGTConv(
+            hidden_channels,
+            hidden_channels,
+            metadata_tuple,
+            heads=num_heads,
+            edge_dim_dict=self.edge_dim_dict,
+            edge_attr_norm=self.edge_attr_norm,
+            edge_attr_scale=self.edge_attr_scale,
+        )
+
+    def _forward_conv(
+        self,
+        conv,
+        x_dict,
+        edge_index_dict,
+        edge_attr_dict=None,
+        batch_dict=None,
+    ):
+        return conv(
+            x_dict,
+            edge_index_dict,
+            edge_attr_dict=edge_attr_dict,
+            batch_dict=batch_dict,
+        )
