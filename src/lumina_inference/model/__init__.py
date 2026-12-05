@@ -15,6 +15,7 @@ implied. See the License for the specific language governing
 permissions and limitations under the License.
 """
 
-from lumina_inference.model.hetero_model import HGT
+from lumina_inference.model.ehgt_conv import EHGTConv
+from lumina_inference.model.hetero_model import EHGT, HGT
 
-__all__ = ["HGT"]
+__all__ = ["HGT", "EHGT", "EHGTConv"]
