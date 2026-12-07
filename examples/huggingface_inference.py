@@ -36,27 +36,31 @@ from lumina_inference.loader.opf_loader import DataLoader
 
 # Download model artifacts from Hugging Face
 config_path = hf_hub_download(
-    repo_id="argonne/LUMINA-2M", filename="config.json"
+    repo_id="argonne/LUMINA", filename="config.json"
 )
 safetensors_path = hf_hub_download(
-    repo_id="argonne/LUMINA-2M", filename="model.safetensors"
+    repo_id="argonne/LUMINA", filename="model.safetensors"
 )
 
 # Load config
 with open(config_path, "r") as f:
     config_data = json.load(f)
 
-# Set up device and modeler
+# Set up device and modeler for the case being served
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-modeler = Modeler(device)
+case_name = config_data.get("case_name", "pglib_opf_case14_ieee")
+modeler = Modeler(device, case_name=case_name)
 
 # Load model
 state_dict = load_file(safetensors_path)
 modeler.load_model(config_data, state_dict)
 
 # Load dataset and create loader
-case_name = config_data.get("case_name", "pglib_opf_case14_ieee")
-dataset = OPFDataset(root="./opf_data", case_name=case_name)
+dataset = OPFDataset(
+    root="./opf_data",
+    case_name=case_name,
+    transform=modeler.virtual_node_transform,
+)
 loader = DataLoader(dataset, batch_size=1, shuffle=False)
 
 # Run predictions (no evaluation)
