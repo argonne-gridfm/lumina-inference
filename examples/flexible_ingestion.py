@@ -7,7 +7,7 @@ This script demonstrates all the ways to load data into LUMINA for inference,
  2. Load from a JSON string → predict
  3. Load from a JSON file (process_json_file) → predict
  4. Load from a MATPOWER .m file → predict  (requires ``pip install pandapower``)
- 5. Build generic HeteroData from raw arrays → predict
+ 5. Build generic HeteroData from raw arrays (needs a model trained on that schema)
  6. Schema validation utilities
 
 Usage:
@@ -34,6 +34,8 @@ import tempfile
 
 import numpy as np
 import torch
+from huggingface_hub import hf_hub_download
+from safetensors.torch import load_file
 from torch_geometric.data import HeteroData
 
 # Import ingestion functions from lumina-inference
@@ -166,22 +168,41 @@ def make_sample_opf_dict(with_solution=False):
 # Helper: Initialize a Modeler (from HuggingFace or local checkpoint)
 # ============================================================================
 
-def init_modeler(device=None):
-    """Initialize a Modeler from HuggingFace Hub.
+def init_modeler(device=None, case_name="pglib_opf_case14_ieee"):
+    """Initialize a Modeler from the Hugging Face Hub.
 
-    Returns None if the model cannot be loaded (e.g. no network, no auth).
+    Args:
+        device (torch.device, optional): Device to load the model on.
+            Defaults to CUDA when available, else CPU.
+        case_name (str): Case the model is served for.
+
+    Returns:
+        Optional[Modeler]: The loaded modeler, or None if the artifacts cannot
+        be downloaded (e.g. no network, no auth). Any other failure raises.
     """
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+    # Only the download is allowed to fail softly: huggingface_hub's network,
+    # HTTP and missing-cache errors are all OSError subclasses.
     try:
-        modeler = Modeler(device)
-        modeler.from_pretrained("argonne/LUMINA-2M")
-        return modeler
-    except Exception as e:
-        print(f"  [WARN] Could not load model: {e}")
+        config_path = hf_hub_download(
+            repo_id="argonne/LUMINA", filename="config.json"
+        )
+        safetensors_path = hf_hub_download(
+            repo_id="argonne/LUMINA", filename="model.safetensors"
+        )
+    except OSError as e:
+        print(f"  [WARN] Could not download model: {e}")
         print("  Skipping live prediction — showing code pattern only.")
         return None
+
+    with open(config_path, "r") as f:
+        config_data = json.load(f)
+
+    modeler = Modeler(device, case_name=case_name, verbose=False)
+    modeler.load_model(config_data, load_file(safetensors_path))
+    return modeler
 
 
 # ============================================================================
@@ -291,11 +312,11 @@ print()
 
 
 # ============================================================================
-# Example 5: Build generic HeteroData (non-OPF) → predict
+# Example 5: Build generic HeteroData (non-OPF)
 # ============================================================================
 
 print("=" * 70)
-print("Example 5: Generic HeteroData (non-OPF) → predict_single()")
+print("Example 5: Generic HeteroData (non-OPF) → HeteroData")
 print("=" * 70)
 
 generic_data = build_hetero_data(
@@ -378,8 +399,12 @@ print("End-to-end prediction pattern (all ingestion paths)")
 print("=" * 70)
 print("""
   # 1. Initialize the modeler (once)
-  modeler = Modeler(torch.device('cpu'))
-  modeler.from_pretrained('argonne/LUMINA-2M')
+  config_path = hf_hub_download(repo_id='argonne/LUMINA', filename='config.json')
+  weights_path = hf_hub_download(repo_id='argonne/LUMINA', filename='model.safetensors')
+  with open(config_path) as f:
+      config_data = json.load(f)
+  modeler = Modeler(torch.device('cpu'), case_name='pglib_opf_case14_ieee')
+  modeler.load_model(config_data, load_file(weights_path))
 
   # 2. Load data from ANY source
   data = load_from_dict(opf_dict)          # Python dict
@@ -393,9 +418,11 @@ print("""
   bus_va_vm = predictions['bus']           # [num_buses, 2]  (va, vm)
   gen_pg_qg = predictions['generator']    # [num_gens, 2]   (pg, qg)
 
-  # 4. Or batch predict with a DataLoader
+  # 4. Or batch predict with a DataLoader (apply the modeler's transform to each sample first)
   from torch_geometric.loader import DataLoader
-  loader = DataLoader([data1, data2, data3], batch_size=2)
+  t = modeler.virtual_node_transform
+  samples = [t(d) if t is not None else d for d in (data1, data2, data3)]
+  loader = DataLoader(samples, batch_size=2)
   all_preds = modeler.run_predictions(loader)
 """)
 
