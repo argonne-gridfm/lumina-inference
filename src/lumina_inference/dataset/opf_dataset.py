@@ -33,6 +33,10 @@ from joblib import Parallel, delayed
 from torch_geometric.data import HeteroData, InMemoryDataset, download_url, extract_tar
 
 from lumina_inference.dataset.ingestion import process_opf_dict
+from lumina_inference.dataset.validation import (
+    MissingDataError,
+    SchemaValidationError,
+)
 
 
 class OPFDataset(InMemoryDataset):
@@ -320,6 +324,12 @@ def process_json_file(json_file, require_solution=True):
     Returns:
         HeteroData or None: Processed data object, or None if JSON
         decoding fails.
+
+    Raises:
+        MissingDataError: If required fields are missing (annotated with
+            ``json_file``).
+        SchemaValidationError: If grid structure, bus feature shape, or
+            ``bus_type`` values are invalid (annotated with ``json_file``).
     """
     with open(json_file) as f:
         try:
@@ -328,4 +338,17 @@ def process_json_file(json_file, require_solution=True):
             print(f"Error decoding JSON from file: {json_file}")
             return None
 
-    return process_opf_dict(obj, require_solution=require_solution)
+    try:
+        return process_opf_dict(obj, require_solution=require_solution)
+    except MissingDataError as e:
+        raise MissingDataError(
+            f"{json_file}: {e}",
+            missing_field=e.missing_field,
+            context=str(json_file),
+        ) from e
+    except SchemaValidationError as e:
+        raise SchemaValidationError(
+            f"{json_file}: {e}",
+            expected=e.expected,
+            actual=e.actual,
+        ) from e

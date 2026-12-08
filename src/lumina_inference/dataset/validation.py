@@ -91,6 +91,13 @@ class MissingDataError(LuminaIngestionError):
 
 OPF_NODE_TYPES: Set[str] = {"bus", "generator", "load", "shunt"}
 
+OPF_BUS_TYPES: Dict[int, str] = {
+    1: "PQ",
+    2: "PV",
+    3: "ref",
+    4: "isolated",
+}
+
 OPF_EDGE_TYPES: Set[Tuple[str, str, str]] = {
     ("bus", "ac_line", "bus"),
     ("bus", "transformer", "bus"),

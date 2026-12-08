@@ -38,9 +38,250 @@ from torch_geometric.data import HeteroData
 
 from lumina_inference.dataset.utils import extract_edge_index, extract_edge_index_rev
 from lumina_inference.dataset.validation import (
+    OPF_BUS_TYPES,
     MissingDataError,
     SchemaValidationError,
 )
+
+
+_VALID_BUS_TYPES = frozenset(OPF_BUS_TYPES)
+_VALID_BUS_TYPE_TUPLE = tuple(OPF_BUS_TYPES)
+_BUS_TYPE_EXPECTED = "|".join(str(k) for k in OPF_BUS_TYPES)
+_BUS_TYPE_ITEMS = [f"{k}={v}" for k, v in OPF_BUS_TYPES.items()]
+_BUS_TYPE_DESC = (
+    f"{', '.join(_BUS_TYPE_ITEMS[:-1])}, or {_BUS_TYPE_ITEMS[-1]}"
+    if len(_BUS_TYPE_ITEMS) > 1
+    else _BUS_TYPE_ITEMS[0]
+)
+_MAX_REPORTED_INVALID = 10
+
+
+def _normalize_scalar(value: Any) -> Any:
+    """Convert NumPy scalar values to native Python scalars for display."""
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
+def _is_valid_bus_type(value: Any) -> bool:
+    """Return True if ``value`` is a non-boolean number in OPF_BUS_TYPES."""
+    return (
+        not isinstance(value, (bool, np.bool_))
+        and isinstance(value, (int, float, np.integer, np.floating))
+        and value in _VALID_BUS_TYPES
+    )
+
+
+def _dedupe_bad_values(
+    values: List[Any],
+    limit: int = _MAX_REPORTED_INVALID,
+) -> Tuple[List[Any], bool]:
+    """Deduplicate up to ``limit`` invalid values in O(1) expected time per item."""
+    unique: List[Any] = []
+    seen_keys = set()
+    seen_nan = False
+    unhashable: List[Any] = []
+    truncated = False
+
+    for raw in values:
+        val = _normalize_scalar(raw)
+        if isinstance(val, float) and np.isnan(val):
+            if seen_nan:
+                continue
+            if len(unique) >= limit:
+                truncated = True
+                break
+            seen_nan = True
+            unique.append(val)
+            continue
+
+        try:
+            key = (type(val), val)
+            if key in seen_keys:
+                continue
+            if len(unique) >= limit:
+                truncated = True
+                break
+            seen_keys.add(key)
+            unique.append(val)
+        except TypeError:
+            already_seen = False
+            for existing in unhashable:
+                if type(val) is not type(existing):
+                    continue
+                if val is existing:
+                    already_seen = True
+                    break
+                try:
+                    if bool(val == existing):
+                        already_seen = True
+                        break
+                except (TypeError, ValueError):
+                    pass
+            if already_seen:
+                continue
+            if len(unique) >= limit:
+                truncated = True
+                break
+            unhashable.append(val)
+            unique.append(val)
+
+    return unique, truncated
+
+
+def _raise_invalid_bus_type(
+    bad_values: List[Any],
+    bad_rows: List[int],
+    total_invalid: int,
+    total_buses: int,
+) -> None:
+    """Raise SchemaValidationError with bounded values, row indices, and 0-index hint."""
+    shown, values_truncated = _dedupe_bad_values(
+        bad_values, limit=_MAX_REPORTED_INVALID
+    )
+    rows_preview = bad_rows[:_MAX_REPORTED_INVALID]
+    rows_suffix = ", ..." if total_invalid > _MAX_REPORTED_INVALID else ""
+    rows_str = f"[{', '.join(str(r) for r in rows_preview)}{rows_suffix}]"
+    shown_str = repr(shown)
+    if values_truncated:
+        shown_str = f"{shown_str[:-1]}, ...]"
+
+    has_zero = False
+    for v in bad_values:
+        nv = _normalize_scalar(v)
+        if not isinstance(nv, bool) and isinstance(nv, (int, float)) and nv == 0:
+            has_zero = True
+            break
+    hint = (
+        " Note: bus_type is 1-indexed (did you pass 0-indexed values?)."
+        if has_zero
+        else ""
+    )
+    raise SchemaValidationError(
+        f"bus_type must be {_BUS_TYPE_DESC}; got {shown_str} at row(s) "
+        f"{rows_str} ({total_invalid} of {total_buses} buses invalid).{hint}",
+        expected=_BUS_TYPE_EXPECTED,
+        actual=shown_str,
+    )
+
+
+def _encode_bus_features(raw_bus: Any) -> torch.Tensor:
+    """Validate raw [num_buses, 4] bus inputs and one-hot encode bus_type."""
+    if isinstance(raw_bus, torch.Tensor):
+        try:
+            bus_t = raw_bus.detach().cpu()
+            if bus_t.dtype == torch.bfloat16:
+                bus_t = bus_t.float()
+            bus_x = bus_t.numpy()
+        except (TypeError, ValueError, RuntimeError) as e:
+            raise SchemaValidationError(
+                f"bus node features must have shape [num_buses, 4] "
+                f"([base_kv, bus_type, vmin, vmax]): {e}",
+                expected="[num_buses, 4]",
+                actual=str(getattr(raw_bus, "dtype", type(raw_bus).__name__)),
+            ) from e
+    else:
+        try:
+            bus_x = np.asarray(raw_bus)
+        except (ValueError, TypeError, OverflowError) as e:
+            raise SchemaValidationError(
+                f"bus node features must have shape [num_buses, 4] "
+                f"([base_kv, bus_type, vmin, vmax]): {e}",
+                expected="[num_buses, 4]",
+                actual=type(raw_bus).__name__,
+            ) from e
+
+    if bus_x.ndim != 2 or bus_x.shape[1] != 4:
+        raise SchemaValidationError(
+            f"bus node features must have shape [num_buses, 4] "
+            f"([base_kv, bus_type, vmin, vmax]); got shape {tuple(bus_x.shape)}.",
+            expected="[num_buses, 4]",
+            actual=str(tuple(bus_x.shape)),
+        )
+
+    is_numeric = bus_x.dtype.kind in "iuf"
+    if is_numeric:
+        bus_type_col = bus_x[:, 1]
+        valid_mask = np.isin(bus_type_col, _VALID_BUS_TYPE_TUPLE)
+        bool_rows: List[int] = []
+        if isinstance(raw_bus, (list, tuple)):
+            # np.asarray coerces Python bools mixed with floats to 1.0/0.0;
+            # reject booleans explicitly before one-hot indexing.
+            bool_rows = [
+                i
+                for i, row in enumerate(raw_bus)
+                if isinstance(row, (list, tuple))
+                and isinstance(row[1], (bool, np.bool_))
+            ]
+            if bool_rows:
+                valid_mask[bool_rows] = False
+        if not np.all(valid_mask):
+            invalid_idx = np.flatnonzero(~valid_mask)
+            if bool_rows:
+                bool_set = set(bool_rows)
+                bad_vals = [
+                    raw_bus[i][1] if i in bool_set else bus_type_col[i]
+                    for i in invalid_idx
+                ]
+            else:
+                bad_vals = bus_type_col[invalid_idx].tolist()
+            _raise_invalid_bus_type(
+                bad_vals,
+                invalid_idx.tolist(),
+                int(invalid_idx.size),
+                int(bus_x.shape[0]),
+            )
+        bus_type = bus_type_col.astype(np.intp)
+    else:
+        bad_raw = []
+        bad_rows = []
+        valid_types = []
+        # For Python sequences of lists/tuples, inspect raw row[1] so strings
+        # in other columns do not coerce valid integer bus_type into strings.
+        bus_type_iter = (
+            (
+                row[1] if isinstance(row, (list, tuple)) else bus_x[i, 1]
+                for i, row in enumerate(raw_bus)
+            )
+            if isinstance(raw_bus, (list, tuple))
+            else bus_x[:, 1]
+        )
+        for idx, bt in enumerate(bus_type_iter):
+            if _is_valid_bus_type(bt):
+                valid_types.append(int(bt))
+            else:
+                bad_raw.append(bt)
+                bad_rows.append(idx)
+        if bad_raw:
+            _raise_invalid_bus_type(
+                bad_raw,
+                bad_rows,
+                len(bad_rows),
+                int(bus_x.shape[0]),
+            )
+        bus_type = np.asarray(valid_types, dtype=np.intp)
+
+    # One-hot encode bus_type (4 types: 1=PQ, 2=PV, 3=ref, 4=isolated)
+    bus_type_onehot = np.eye(len(OPF_BUS_TYPES), dtype=np.float32)[bus_type - 1]
+    other = np.delete(bus_x, 1, axis=1)
+    if is_numeric:
+        bus_x_wo_type = other.astype(np.float32)
+    else:
+        # Match torch.tensor(..., float32) strictness used by generator/load/shunt
+        # so None or numeric strings in base_kv/vmin/vmax are not coerced to NaN/float.
+        try:
+            bus_x_wo_type = torch.tensor(
+                other.tolist(), dtype=torch.float32
+            ).numpy()
+        except (TypeError, ValueError, RuntimeError) as e:
+            raise SchemaValidationError(
+                f"bus node features must be numeric: {e}",
+                expected="numeric [num_buses, 4]",
+                actual=str(bus_x.dtype),
+            ) from e
+    # Final: [base_kv, vmin, vmax, pq, pv, ref, isolated]
+    bus_x_final = np.concatenate([bus_x_wo_type, bus_type_onehot], axis=1)
+    return torch.tensor(bus_x_final, dtype=torch.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -74,7 +315,9 @@ def process_opf_dict(
     Raises:
         MissingDataError: If ``'grid'`` key is missing, or if
             ``require_solution`` is True and ``'solution'`` is absent.
-        SchemaValidationError: If required grid structure is invalid.
+        SchemaValidationError: If required grid structure, bus feature shape,
+            or ``bus_type`` values (must be 1=PQ, 2=PV, 3=ref, 4=isolated)
+            are invalid.
     """
     if "grid" not in obj:
         raise MissingDataError(
@@ -120,14 +363,7 @@ def process_opf_dict(
 
     # Bus: x = [base_kv, bus_type, vmin, vmax] → one-hot encode bus_type
     if "bus" in grid["nodes"]:
-        bus_x = np.array(grid["nodes"]["bus"])
-        bus_type = bus_x[:, 1].astype(int)
-        # One-hot encode bus_type (4 types: 1=PQ, 2=PV, 3=ref, 4=isolated)
-        bus_type_onehot = np.eye(4)[bus_type - 1]
-        bus_x_wo_type = np.delete(bus_x, 1, axis=1)
-        # Final: [base_kv, vmin, vmax, pq, pv, ref, isolated]
-        bus_x_final = np.concatenate([bus_x_wo_type, bus_type_onehot], axis=1)
-        hdata["bus"].x = torch.tensor(bus_x_final, dtype=torch.float32)
+        hdata["bus"].x = _encode_bus_features(grid["nodes"]["bus"])
 
     # Generator: x = [mbase, pg, pmin, pmax, qg, qmin, qmax, vg, cost_sq, cost_lin, cost_off]
     if "generator" in grid["nodes"]:
@@ -244,6 +480,8 @@ def load_from_json_file(
     Raises:
         FileNotFoundError: If the file does not exist.
         MissingDataError: On JSON decode errors or missing required fields.
+        SchemaValidationError: If grid structure, bus feature shape, or
+            ``bus_type`` values are invalid.
     """
     path = Path(path)
     if not path.exists():
@@ -277,6 +515,8 @@ def load_from_json_string(
 
     Raises:
         MissingDataError: On JSON decode errors or missing required fields.
+        SchemaValidationError: If grid structure, bus feature shape, or
+            ``bus_type`` values are invalid.
     """
     try:
         obj = json.loads(json_str)
@@ -308,6 +548,8 @@ def load_from_dict(
 
     Raises:
         MissingDataError: If required fields are missing.
+        SchemaValidationError: If grid structure, bus feature shape, or
+            ``bus_type`` values are invalid.
     """
     return process_opf_dict(data_dict, require_solution=require_solution)
 
@@ -334,6 +576,8 @@ def load_from_matpower(
         FileNotFoundError: If the file does not exist.
         ImportError: If pandapower is not installed.
         ValueError: If the file cannot be parsed.
+        SchemaValidationError: If grid structure, bus feature shape, or
+            ``bus_type`` values are invalid.
     """
     try:
         import pandapower as pp

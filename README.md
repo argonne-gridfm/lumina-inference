@@ -132,7 +132,7 @@ data = build_hetero_data(
 )
 ```
 
-> 📖 See [docs/flexible_ingestion.md](docs/flexible_ingestion.md) for the full guide and [examples/flexible_ingestion.py](examples/flexible_ingestion.py) for runnable examples.
+> 📖 See [examples/flexible_ingestion.py](examples/flexible_ingestion.py) for runnable examples.
 
 ## 🗂️ Model Artifacts
 
@@ -150,7 +150,7 @@ These are downloaded automatically via `huggingface_hub.hf_hub_download()`.
 The package uses the **OPFData** heterogeneous graph format with the following node and edge types:
 
 ### 🟢 Node Types
-- **`bus`**: Power system buses with features `[base_kv, vmin, vmax, bus_type_onehot...]` (7 features)
+- **`bus`**: Power system buses. Raw input shape `[num_buses, 4]` with columns `[base_kv, bus_type, vmin, vmax]`, where `bus_type` is 1-indexed (`1=PQ`, `2=PV`, `3=ref`, `4=isolated`; integer-valued floats such as `1.0` are accepted, and invalid values raise `SchemaValidationError`); `process_opf_dict()` one-hot encodes `bus_type` into `[base_kv, vmin, vmax, pq, pv, ref, isolated]` (7 features)
 - **`generator`**: Generators with features `[mbase, pg, pmin, pmax, qg, qmin, qmax, vg, costs...]` (11 features)
 - **`load`**: Loads with features `[pd, qd]` (2 features)
 - **`shunt`**: Shunts with features `[bs, gs]` (2 features)
