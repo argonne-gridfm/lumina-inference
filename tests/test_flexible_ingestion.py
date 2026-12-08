@@ -292,6 +292,230 @@ class TestProcessOpfDict:
         # Bus 2: type 1 (PQ) → [1, 0, 0, 0]
         assert bus_x[2, 3:7].tolist() == pytest.approx([1, 0, 0, 0])
 
+    @pytest.mark.parametrize(
+        "bus_rows",
+        [
+            [
+                [69.0, 1, 0.94, 1.06],
+                [69.0, 2, 0.94, 1.06],
+                [69.0, 3, 0.94, 1.06],
+                [69.0, 4, 0.94, 1.06],
+            ],
+            [
+                [69.0, 1.0, 0.94, 1.06],
+                [69.0, 2.0, 0.94, 1.06],
+                [69.0, 3.0, 0.94, 1.06],
+                [69.0, 4.0, 0.94, 1.06],
+            ],
+            np.array(
+                [
+                    [69, 1, 0, 2],
+                    [69, 2, 0, 2],
+                    [69, 3, 0, 2],
+                    [69, 4, 0, 2],
+                ],
+                dtype=np.int64,
+            ),
+            np.array(
+                [
+                    [69.0, 1, 0.94, 1.06],
+                    [69.0, 2, 0.94, 1.06],
+                    [69.0, 3, 0.94, 1.06],
+                    [69.0, 4, 0.94, 1.06],
+                ],
+                dtype=object,
+            ),
+            (
+                (69.0, 1, 0.94, 1.06),
+                (69.0, 2, 0.94, 1.06),
+                (69.0, 3, 0.94, 1.06),
+                (69.0, 4, 0.94, 1.06),
+            ),
+            [
+                torch.tensor([69.0, 1.0, 0.94, 1.06]),
+                torch.tensor([69.0, 2.0, 0.94, 1.06]),
+                torch.tensor([69.0, 3.0, 0.94, 1.06]),
+                torch.tensor([69.0, 4.0, 0.94, 1.06]),
+            ],
+            torch.tensor(
+                [
+                    [69.0, 1.0, 0.94, 1.06],
+                    [69.0, 2.0, 0.94, 1.06],
+                    [69.0, 3.0, 0.94, 1.06],
+                    [69.0, 4.0, 0.94, 1.06],
+                ],
+                dtype=torch.float32,
+            ),
+        ],
+    )
+    def test_bus_type_all_valid_representations(self, opf_dict_no_solution, bus_rows):
+        """Integer, exact-float, NumPy, tuple, and Tensor bus_type 1..4 should encode identically."""
+        opf_dict_no_solution["grid"]["nodes"]["bus"] = bus_rows
+        data = process_opf_dict(opf_dict_no_solution)
+        bus_x = data["bus"].x
+
+        assert bus_x.shape == (4, 7)
+        assert bus_x[:, 0].tolist() == pytest.approx([69.0] * 4)
+        assert torch.equal(
+            bus_x[:, 3:7],
+            torch.tensor(
+                [
+                    [1.0, 0.0, 0.0, 0.0],  # 1=PQ
+                    [0.0, 1.0, 0.0, 0.0],  # 2=PV
+                    [0.0, 0.0, 1.0, 0.0],  # 3=ref
+                    [0.0, 0.0, 0.0, 1.0],  # 4=isolated
+                ],
+                dtype=torch.float32,
+            ),
+        )
+
+    @pytest.mark.parametrize(
+        "bad_bus_type",
+        [
+            0,
+            -1,
+            -2,
+            -3,
+            -4,
+            5,
+            0.5,
+            1.9,
+            True,
+            False,
+            "1",
+            "PQ",
+            None,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        ],
+    )
+    def test_invalid_bus_type_raises_schema_validation_error(
+        self, opf_dict_no_solution, bad_bus_type
+    ):
+        """Out-of-range, non-integer, boolean, or non-numeric bus_type must fail loudly."""
+        opf_dict_no_solution["grid"]["nodes"]["bus"][0][1] = bad_bus_type
+
+        with pytest.raises(SchemaValidationError) as exc_info:
+            process_opf_dict(opf_dict_no_solution)
+
+        err = exc_info.value
+        assert err.expected == "1|2|3|4"
+        assert "bus_type must be 1=PQ, 2=PV, 3=ref, or 4=isolated" in str(err)
+        assert "at row(s) [0]" in str(err)
+
+    @pytest.mark.parametrize(
+        "bad_bus_array",
+        [
+            np.array([[69.0, 0.0, 0.94, 1.06]], dtype=np.float32),
+            np.array([[69.0, 1.5, 0.94, 1.06]], dtype=np.float32),
+            np.array([[69.0, 5.0, 0.94, 1.06]], dtype=np.float32),
+            np.array([[69.0, np.nan, 0.94, 1.06]], dtype=np.float32),
+            np.array([[69, 0, 1, 2]], dtype=np.int64),
+            np.array([[69.0, True, 0.94, 1.06]], dtype=object),
+            np.array([[True, True, False, False]], dtype=bool),
+            torch.tensor([[69.0, 0.0, 0.94, 1.06]], dtype=torch.float32),
+            torch.tensor([[69.0, 5.0, 0.94, 1.06]], dtype=torch.float32),
+            torch.tensor([[True, True, False, False]], dtype=torch.bool),
+        ],
+    )
+    def test_invalid_bus_type_ndarray_and_tensor_raises_schema_validation_error(
+        self, opf_dict_no_solution, bad_bus_array
+    ):
+        """Invalid bus_type inside NumPy arrays or Tensors must raise SchemaValidationError."""
+        opf_dict_no_solution["grid"]["nodes"]["bus"] = bad_bus_array
+
+        with pytest.raises(SchemaValidationError, match="bus_type must be"):
+            process_opf_dict(opf_dict_no_solution)
+
+    def test_zero_indexed_bus_grid_rejected_with_row_and_hint(
+        self, opf_dict_no_solution
+    ):
+        """Regression test for issue #20: 0-indexed convention must fail with clear context."""
+        opf_dict_no_solution["grid"]["nodes"]["bus"] = [
+            [69.0, 2, 0.94, 1.06],  # intended 3=ref
+            [69.0, 1, 0.94, 1.06],  # intended 2=PV
+            [69.0, 0, 0.94, 1.06],  # intended 1=PQ -> caught at row 2
+            [69.0, 0, 0.94, 1.06],  # intended 1=PQ -> caught at row 3
+        ]
+        with pytest.raises(SchemaValidationError) as exc_info:
+            load_from_dict(opf_dict_no_solution)
+
+        msg = str(exc_info.value)
+        assert "got [0.0]" in msg
+        assert "at row(s) [2, 3] (2 of 4 buses invalid)" in msg
+        assert "1-indexed" in msg
+        assert exc_info.value.expected == "1|2|3|4"
+        assert exc_info.value.actual == "[0.0]"
+
+    def test_invalid_bus_type_dedupes_and_caps_large_errors(
+        self, opf_dict_no_solution
+    ):
+        """Duplicate values collapse cleanly and huge invalid grids produce bounded messages."""
+        opf_dict_no_solution["grid"]["nodes"]["bus"] = [
+            [69.0, 0.0, 0.94, 1.06],
+            [69.0, 0.0, 0.94, 1.06],
+            [69.0, 5.0, 0.94, 1.06],
+            [69.0, float("nan"), 0.94, 1.06],
+            [69.0, float("nan"), 0.94, 1.06],
+            [69.0, 2.0, 0.94, 1.06],
+        ]
+        with pytest.raises(SchemaValidationError) as exc_info:
+            process_opf_dict(opf_dict_no_solution)
+        msg = str(exc_info.value)
+        assert "got [0.0, 5.0, nan]" in msg
+        assert "at row(s) [0, 1, 2, 3, 4] (5 of 6 buses invalid)" in msg
+
+        # Large grid with all unique invalid floats must stay fast and capped
+        opf_dict_no_solution["grid"]["nodes"]["bus"] = [
+            [69.0, 0.1 + 0.001 * i, 0.94, 1.06] for i in range(500)
+        ]
+        with pytest.raises(SchemaValidationError) as exc_info_large:
+            process_opf_dict(opf_dict_no_solution)
+        large_msg = str(exc_info_large.value)
+        assert "(500 of 500 buses invalid)" in large_msg
+        assert len(large_msg) < 500
+
+    @pytest.mark.parametrize(
+        "bad_bus_nodes",
+        [
+            [],
+            [[138.0, 1, 0.94]],
+            [[138.0, 1, 0.94, 1.06, 0, 0, 0]],
+            [[138.0, 1, 0.94, 1.06], [138.0, 2, 0.94]],
+        ],
+    )
+    def test_invalid_bus_shape_raises_schema_validation_error(
+        self, opf_dict_no_solution, bad_bus_nodes
+    ):
+        """Bus inputs that are not [num_buses, 4] should raise SchemaValidationError."""
+        opf_dict_no_solution["grid"]["nodes"]["bus"] = bad_bus_nodes
+
+        with pytest.raises(SchemaValidationError, match="shape"):
+            process_opf_dict(opf_dict_no_solution)
+
+    @pytest.mark.parametrize("bad_other_val", ["bad_kv", "69.0", None])
+    def test_non_numeric_other_bus_column_raises_schema_validation_error(
+        self, opf_dict_no_solution, bad_other_val
+    ):
+        """Non-numeric bus kv/vmin/vmax entries (including None and numeric strings) must raise."""
+        opf_dict_no_solution["grid"]["nodes"]["bus"][0][0] = bad_other_val
+
+        with pytest.raises(SchemaValidationError, match="numeric"):
+            process_opf_dict(opf_dict_no_solution)
+
+    @pytest.mark.parametrize("bad_other_val", ["69.0", None])
+    def test_non_numeric_other_bus_column_object_ndarray_raises(
+        self, opf_dict_no_solution, bad_other_val
+    ):
+        """Object ndarrays with None or numeric strings in non-bus_type columns must raise."""
+        rows = opf_dict_no_solution["grid"]["nodes"]["bus"]
+        rows[0][0] = bad_other_val
+        opf_dict_no_solution["grid"]["nodes"]["bus"] = np.array(rows, dtype=object)
+
+        with pytest.raises(SchemaValidationError, match="numeric"):
+            process_opf_dict(opf_dict_no_solution)
+
 
 # ============================================================================
 # Tests: load_from_* functions
@@ -408,6 +632,20 @@ class TestProcessJsonFile:
             assert result is None
         finally:
             os.unlink(tmp_path)
+
+    def test_invalid_bus_type_includes_filename(
+        self, opf_dict_with_solution, tmp_path
+    ):
+        """SchemaValidationError from process_json_file should name the offending file."""
+        opf_dict_with_solution["grid"]["nodes"]["bus"][0][1] = 0
+        json_file = tmp_path / "bad_bus.json"
+        json_file.write_text(json.dumps(opf_dict_with_solution))
+
+        with pytest.raises(SchemaValidationError) as exc_info:
+            process_json_file(str(json_file), require_solution=True)
+
+        assert str(json_file) in str(exc_info.value)
+        assert "bus_type must be" in str(exc_info.value)
 
 
 # ============================================================================
